@@ -112,9 +112,15 @@ public final class BossFlowerGuard {
             ArrayList<EntityMonster> arrayList = new ArrayList<EntityMonster>();
             for (GameEntity gameEntity : map.values()) {
                 EntityMonster entityMonster;
+                // [fix:boss-stack] Match the group and the boss *family*, not an exact
+                // entityTypeId. With an exact match a spawned boss whose type drifted was never
+                // despawned, so every respawn pass left another copy standing in the arena.
                 if (!(gameEntity instanceof EntityMonster)
-                        || (entityMonster = (EntityMonster) gameEntity).getGroupId() != n
-                        || n2 > 0 && entityMonster.getEntityTypeId() != n2) continue;
+                        || (entityMonster = (EntityMonster) gameEntity).getGroupId() != n) continue;
+                if (n2 > 0
+                        && entityMonster.getEntityTypeId() != n2
+                        && !(entityMonster.getEntityTypeId() / 100 == n2 / 100
+                                && Math.abs(entityMonster.getEntityTypeId() - n2) <= 10)) continue;
                 try {
                     if (!entityMonster.isAlive()) {
                         continue;
@@ -126,7 +132,12 @@ public final class BossFlowerGuard {
             }
             for (GameEntity gameEntity : arrayList) {
                 try {
-                    scene.removeEntity(gameEntity);
+                    // [fix:boss-stack] VISION_REMOVE so the client drops the model instead of
+                    // playing a death animation that leaves a corpse on the arena floor.
+                    scene.removeEntity(
+                            gameEntity,
+                            emu.grasscutter.net.proto.VisionTypeOuterClass.VisionType
+                                    .VisionType_VISION_REMOVE);
                 } catch (Throwable throwable) {
                 }
             }

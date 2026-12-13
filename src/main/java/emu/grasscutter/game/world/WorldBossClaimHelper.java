@@ -158,12 +158,11 @@ public final class WorldBossClaimHelper {
                     spawn.setAccessible(true);
                     spawn.invoke(null, scene, sm, entry);
                 }
-                if (!WorldBossSpawnHelper.isJavaExclusiveBossGroup(groupId)) {
-                    try {
-                        sm.refreshGroupMonster(groupId);
-                    } catch (Throwable ignored) {
-                    }
-                }
+                // [fix:boss-stack] No whole-group refresh here. ensureBossGroupLoadedAndSpawned
+                // above already respawns the ONE boss the catalog indexes; refreshGroupMonster
+                // re-created every variant the group holds (Geovishap 133103640 owns
+                // 26050101/26050201/26050301/26050401), which is exactly the "four bosses appear
+                // the moment I claim the reward" report.
             }
 
             // Sweep again after respawn + delayed (finishOpen's 2s scheduleDespawn race).

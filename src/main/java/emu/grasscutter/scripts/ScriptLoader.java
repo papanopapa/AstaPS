@@ -29,6 +29,9 @@ public class ScriptLoader {
     @Getter private static ScriptLib scriptLib;
     @Getter private static LuaValue scriptLibLua;
 
+    /** Metatable ({@code __index -> ScriptLib}) shared by every per-call context table. */
+    private static volatile LuaTable scriptContextMetatable;
+
     /** suggest GC to remove it if the memory is less */
     private static Map<String, SoftReference<String>> scriptSources = new ConcurrentHashMap<>();
 
@@ -124,8 +127,172 @@ public class ScriptLoader {
 
         scriptLib = new ScriptLib();
         scriptLibLua = CoerceJavaToLua.coerce(scriptLib);
-        ctx.globals.set("ScriptLib", scriptLibLua);
+        var scriptLibStub = withMissingApiStubs(scriptLibLua);
+        ctx.globals.set("ScriptLib", scriptLibStub);
     }
+
+    /**
+     * Builds the first argument every scene/entity script receives as {@code context}.
+     *
+     * <p>It used to be {@link ScriptLib} itself, so the data fields scripts read directly off it -
+     * {@code context.source_entity_id}, {@code context.target_entity_id}, {@code context.param1..3} -
+     * were always nil. Thirty-odd shipped scripts (rotating cubes, monument puzzles, fishing, the
+     * BlackBoxPlay modules) compare those ids to {@code GetEntityIdByConfigId} before doing anything,
+     * so their handlers could never fire. A fresh table per call exposes the fields while still
+     * resolving every {@code context.SomeApi(...)} through the shared ScriptLib metatable.
+     */
+    public static LuaValue buildScriptContext() {
+        if (scriptLib == null) {
+            return scriptLibLua == null ? LuaValue.NIL : scriptLibLua;
+        }
+
+        var context = new LuaTable();
+        var params = scriptLib.getCurrentCallParams();
+        if (params != null) {
+            context.set("source_entity_id", params.source_eid);
+            context.set("target_entity_id", params.target_eid);
+            context.set("param1", params.param1);
+            context.set("param2", params.param2);
+            context.set("param3", params.param3);
+            context.set("group_id", params.group_id);
+            context.set("event_type", params.type);
+            if (params.source != null) {
+                context.set("event_source", params.source);
+            }
+        }
+
+        context.setmetatable(contextMetatable());
+        return context;
+    }
+
+    /** Names already reported as unimplemented, so the log does not drown. */
+    private static final Set<String> reportedMissingApis =
+            Collections.synchronizedSet(new HashSet<>());
+
+    /**
+     * Wraps the coerced {@link ScriptLib} userdata so that any API the Java side does not
+     * implement resolves to a no-op returning 0 instead of {@code nil}.
+     *
+     * <p>7.2 quest/scene scripts call a lot of helpers AstaPS never implemented (for example
+     * {@code SetGroupDead}). A {@code nil} call throws inside the action callback and aborts the
+     * whole trigger, which is why gadgets, puzzles and chests silently stop responding until the
+     * group is reloaded. Returning 0 keeps the script's happy path alive.
+     */
+    private static LuaValue withMissingApiStubs(LuaValue backing) {
+        var index =
+                new VarArgFunction() {
+                    @Override
+                    public Varargs invoke(Varargs args) {
+                        var key = args.arg(2);
+                        var resolved = backing.get(key);
+                        if (!resolved.isnil()) {
+                            return bindScriptLibMember(backing, resolved, key.tojstring());
+                        }
+                        var name = key.tojstring();
+                        if (reportedMissingApis.add(name)) {
+                            Grasscutter.getLogger()
+                                    .warn(
+                                            "[LUA] ScriptLib.{} is not implemented; returning 0 so the script can continue.",
+                                            name);
+                        }
+                        return missingApiStub();
+                    }
+                };
+        var metatable = new LuaTable();
+        metatable.set("__index", index);
+        var wrapper = new LuaTable();
+        wrapper.setmetatable(metatable);
+        return wrapper;
+    }
+
+    private static LuaValue missingApiStub() {
+        return new VarArgFunction() {
+            @Override
+            public Varargs invoke(Varargs stubArgs) {
+                return LuaValue.ZERO;
+            }
+        };
+    }
+
+    /**
+     * Binds a ScriptLib method so it can be called through a context table.
+     *
+     * <p>LuaJ requires the first argument of a coerced Java instance method to be the instance
+     * itself. Scene scripts are written for the reference server, where {@code context} <em>is</em>
+     * the ScriptLib userdata, so every call passes it explicitly:
+     * {@code ScriptLib.GetGroupVariableValue(context, "x")}. Once {@code context} became a table the
+     * first argument no longer satisfied that check ("userdata expected, got table") and every such
+     * call failed. Here the context argument is dropped and the real ScriptLib userdata is prepended
+     * in its place, keeping both spellings - with and without the leading {@code context} - working.
+     */
+    private static LuaValue bindScriptLibMember(LuaValue backing, LuaValue member, String name) {
+        if (member == null || !member.isfunction()) {
+            return member;
+        }
+
+        var cached = boundMembers.get(name);
+        if (cached != null) return cached;
+
+        var bound =
+                new VarArgFunction() {
+                    @Override
+                    public Varargs invoke(Varargs args) {
+                        var start = 1;
+                        if (args.narg() >= 1) {
+                            var first = args.arg(1);
+                            if (first.istable() && first.getmetatable() == scriptContextMetatable) {
+                                start = 2;
+                            }
+                        }
+                        var count = Math.max(0, args.narg() - start + 1);
+                        var forwarded = new LuaValue[count + 1];
+                        forwarded[0] = backing;
+                        for (var i = 0; i < count; i++) {
+                            forwarded[i + 1] = args.arg(start + i);
+                        }
+                        return member.invoke(LuaValue.varargsOf(forwarded));
+                    }
+                };
+        boundMembers.put(name, bound);
+        return bound;
+    }
+
+    /** Bound member wrappers, keyed by the member's string form; ScriptLib is a singleton. */
+    private static final Map<String, LuaValue> boundMembers = new ConcurrentHashMap<>();
+
+    /** The metatable every context table carries; the marker bound methods look for. */
+    private static LuaTable contextMetatable() {
+        var metatable = scriptContextMetatable;
+        if (metatable != null) return metatable;
+
+        synchronized (ScriptLoader.class) {
+            if (scriptContextMetatable != null) return scriptContextMetatable;
+
+            var created = new LuaTable();
+            created.set(
+                    "__index",
+                    new TwoArgFunction() {
+                        @Override
+                        public LuaValue call(LuaValue table, LuaValue key) {
+                            var member = scriptLibLua.get(key);
+                            if (member.isnil()) {
+                                var name = key.tojstring();
+                                if (reportedMissingApis.add(name)) {
+                                    Grasscutter.getLogger()
+                                            .warn(
+                                                    "[LUA] ScriptLib.{} is not implemented; returning 0 so the script can continue.",
+                                                    name);
+                                }
+                                return missingApiStub();
+                            }
+                            return bindScriptLibMember(scriptLibLua, member, key.tojstring());
+                        }
+                    });
+            scriptContextMetatable = created;
+            return created;
+        }
+    }
+
 
     private static <T extends Enum<T>> void addEnumByOrdinal(
             LuajContext ctx, T[] enumArray, String name) {
@@ -165,14 +332,17 @@ public class ScriptLoader {
      * @return The result of the evaluation.
      */
     public static Object eval(CompiledScript script, Bindings bindings) throws ScriptException {
-        // Set the current bindings.
+        // Nested requires (one Common module requiring another) run while the outer evaluation is
+        // still using the bindings; clearing the reference in the inner call used to leave the outer
+        // module's remaining requires evaluating into the engine's own globals, where their
+        // definitions were lost.
+        var previous = currentBindings.get();
         currentBindings.set(bindings);
-        // Evaluate the script.
-        var result = script.eval(bindings);
-        // Clear the current bindings.
-        currentBindings.set(null);
-
-        return result;
+        try {
+            return script.eval(bindings);
+        } finally {
+            currentBindings.set(previous);
+        }
     }
 
     static final class RequireFunction extends OneArgFunction {
@@ -270,6 +440,41 @@ public class ScriptLoader {
         return trimmed.substring(firstQuote + 1, lastQuote);
     }
 
+    /** How deep nested module requires are followed before they are left to run time. */
+    private static final int MAX_REQUIRE_DEPTH = 8;
+
+    /**
+     * Replaces {@code require "X"} lines with the source of {@code Common/X.lua}, recursively.
+     *
+     * <p>Generated modules read locals declared by the group script ({@code defs}, {@code base_info}),
+     * which only works when the module's code ends up in the same chunk. A module inlined once is
+     * skipped, so a diamond include does not define its globals twice.
+     */
+    static String inlineRequiredScripts(
+            String sources, boolean useAbsPath, Set<String> inlined, int depth) {
+        if (sources == null || depth > MAX_REQUIRE_DEPTH || !sources.contains("require")) {
+            return sources;
+        }
+
+        var output = new StringBuilder(sources.length());
+        for (var line : sources.split("\n")) {
+            var scriptName = extractRequiredScriptName(line);
+            if (scriptName == null) {
+                output.append(line).append('\n');
+                continue;
+            }
+
+            var scriptPath = "Common/" + scriptName + ".lua";
+            var scriptSource = readScript(scriptPath, useAbsPath);
+            if (scriptSource == null) continue;
+            if (!inlined.add(scriptPath)) continue;
+
+            output.append(inlineRequiredScripts(scriptSource, useAbsPath, inlined, depth + 1))
+                    .append('\n');
+        }
+        return output.toString();
+    }
+
     /**
      * Fetches a script and compiles it, or uses the cached varient.
      *
@@ -311,25 +516,12 @@ public class ScriptLoader {
             if (sources == null) return null;
 
             // Check to see if the script references other scripts.
+            // Inline Common modules into the script that requires them. A module can require another
+            // module (LightSquare_V2 -> LightSquare), and the generated modules read the group
+            // script's file-local `defs`; only textual inlining puts them in that chunk's scope, so
+            // this has to recurse rather than leave nested requires for run time.
             if (!Configuration.FAST_REQUIRE && sources.contains("require")) {
-                var lines = sources.split("\n");
-                var output = new StringBuilder();
-                for (var line : lines) {
-                    var scriptName = extractRequiredScriptName(line);
-                    if (scriptName == null) {
-                        output.append(line).append("\n");
-                        continue;
-                    }
-
-                    // Resolve the script path.
-                    var scriptPath = "Common/" + scriptName + ".lua";
-                    var scriptSource = ScriptLoader.readScript(scriptPath, useAbsPath);
-                    if (scriptSource == null) continue;
-
-                    // Append the script source.
-                    output.append(scriptSource).append("\n");
-                }
-                sources = output.toString();
+                sources = inlineRequiredScripts(sources, useAbsPath, new HashSet<>(), 0);
             }
 
             // Compile a prototype rather than a closure. The closure is built per evaluation,

@@ -363,6 +363,30 @@ public class Scene {
     }
 
     private void addEntityDirectly(GameEntity entity) {
+        // [fix:boss-stack] Last-line guard against duplicate monsters. A scene block can be
+        // re-entered by the boss respawn helpers / a group reload, and blindly putting another
+        // entity with the same group+configId leaves the client showing several copies of one
+        // boss where only the newest one owns HP (the rest are untargetable and take no damage).
+        if (entity instanceof EntityMonster
+                && ((EntityMonster) entity).getGroupId() > 0
+                && !getEntities().containsKey(entity.getId())) {
+            EntityMonster incoming = (EntityMonster) entity;
+            for (GameEntity existing : getEntities().values()) {
+                if (existing instanceof EntityMonster
+                        && ((EntityMonster) existing).getGroupId() == incoming.getGroupId()
+                        && existing.getConfigId() == incoming.getConfigId()
+                        && ((EntityMonster) existing).isAlive()) {
+                    Grasscutter.getLogger()
+                            .warn(
+                                    "Scene {} blocked duplicate monster cfg={} group={} (alive entity {} already present)",
+                                    getId(),
+                                    incoming.getConfigId(),
+                                    incoming.getGroupId(),
+                                    existing.getId());
+                    return;
+                }
+            }
+        }
         getEntities().put(entity.getId(), entity);
         if (blossomManager != null) blossomManager.onSceneEntityCreated(entity);
         entity.onCreate();
@@ -536,6 +560,40 @@ public class Scene {
         if (target instanceof EntityAvatar) {
             if (((EntityAvatar) target).getPlayer().isInGodMode()) {
                 return;
+            }
+        }
+
+        if (target instanceof EntityGadget hitGadget) {
+            // A hit on a gadget is otherwise completely invisible: it leaves no log, dispatches
+            // no Lua event and (for the HP-less scene props) does not even reach damage().
+            // Rotation-cube / monument puzzles are driven from this hit, so record who hit what.
+            Grasscutter.getLogger()
+                    .debug(
+                            "[GADGET-HIT] attacker={} entity={} group={} config={} gid={} state={}"
+                                    + " dmg={} elem={} hp={}",
+                            result.getAttackerId(),
+                            hitGadget.getId(),
+                            hitGadget.getGroupId(),
+                            hitGadget.getConfigId(),
+                            hitGadget.getGadgetId(),
+                            hitGadget.getState(),
+                            result.getDamage(),
+                            result.getElementType(),
+                            hitGadget.getFightProperty(FightProperty.FIGHT_PROP_CUR_HP));
+
+            // Rotation-cube / monument puzzles are driven from the hit itself: their group script
+            // defines a hit handler (BlackBoxPlay/LightSquare's SquareBeHit) that nothing else
+            // dispatches, and HP-less scene gadgets never reach runLuaCallbacks.
+            try {
+                this.getScriptManager()
+                        .callGadgetHitHandler(
+                                hitGadget,
+                                result.getAttackerId(),
+                                (int) result.getDamage(),
+                                result.getElementType());
+            } catch (Throwable throwable) {
+                Grasscutter.getLogger()
+                        .warn("gadget hit dispatch failed: {}", throwable.toString());
             }
         }
 
@@ -915,6 +973,14 @@ public class Scene {
         }
 
         this.checkNpcGroup();
+
+        // Drives world-boss respawn. Without this call the trounce-flower / empty-arena
+        // respawn path in WorldBossSpawnHelper.ensureNearbyBosses had no caller at all, so a
+        // world boss killed without its flower being claimed never came back for the rest of
+        // the process. Scene 3 is the open world; the helper does its own 1s throttling.
+        if (this.getId() == 3) {
+            WorldBossSpawnHelper.ensureNearbyBosses(this);
+        }
 
         this.finishLoading();
         this.checkPlayerRespawn();

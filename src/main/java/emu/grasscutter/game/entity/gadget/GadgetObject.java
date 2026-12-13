@@ -29,7 +29,11 @@ public class GadgetObject extends GadgetContent {
         if (itemData == null) {
             // Gates and mechanisms have no gather data, so they used to return here silently: no
             // packet to the client, no script event, and the group script never ran. Give the
-            // Shrine of Depths gates a chance before falling through.
+            // Thunder Seed planter and the Shrine of Depths gates a chance before falling through.
+            if (ThunderSeedInteractHelper.tryInteract(player, getGadget(), req)) {
+                // The planter stays in the scene; its state change is the whole interaction.
+                return false;
+            }
             if (TempleShrineHelper.onInteract(getGadget(), player)) {
                 // The interaction is handled, but deletion is owned by the group Lua script.
                 return false;

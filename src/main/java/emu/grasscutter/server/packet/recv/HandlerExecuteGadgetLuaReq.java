@@ -1,5 +1,6 @@
 package emu.grasscutter.server.packet.recv;
 
+import emu.grasscutter.Grasscutter;
 import emu.grasscutter.game.entity.*;
 import emu.grasscutter.game.player.Player;
 import emu.grasscutter.net.packet.*;
@@ -26,6 +27,29 @@ public class HandlerExecuteGadgetLuaReq extends PacketHandler {
                 result =
                         gadget.onClientExecuteRequest(
                                 req.getParam1(), req.getParam2(), req.getParam3());
+
+            // The round trip itself has no other trace: without this line a dropped request and a
+            // controller that ran but changed nothing look identical in the log.
+            Grasscutter.getLogger()
+                    .debug(
+                            "[LUA] ExecuteGadgetLua uid={} gadget={} gid={} params={}/{}/{} result={} state={}",
+                            player.getUid(),
+                            gadget.getConfigId(),
+                            gadget.getGadgetId(),
+                            req.getParam1(),
+                            req.getParam2(),
+                            req.getParam3(),
+                            result,
+                            gadget.getState());
+        } else {
+            Grasscutter.getLogger()
+                    .debug(
+                            "[LUA] ExecuteGadgetLua uid={} for unknown entity {} (params {}/{}/{})",
+                            player.getUid(),
+                            req.getSourceEntityId(),
+                            req.getParam1(),
+                            req.getParam2(),
+                            req.getParam3());
         }
 
         player.sendPacket(new PacketExecuteGadgetLuaRsp(result));

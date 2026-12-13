@@ -64,14 +64,55 @@ public final class ActionServerLuaCall extends AbilityActionHandler {
                 yield ActionServerLuaCall.callFunction(script, functionName, ability, action);
             }
             case Gadget -> {
+                if (functionName == null || functionName.isBlank()) yield false;
                 var controller = target.getEntityController();
-                if (controller == null || functionName == null || functionName.isBlank())
-                    yield false;
-
-                // Hand off the function handling to the controller.
-                //    controller.callControllerScriptFunc(target, functionName, ability, action);
-
-                yield true;
+                if (controller != null) {
+                    var p1 = action.param1.getInt(ability);
+                    var p2 = action.param2.getInt(ability);
+                    var p3 = action.param3.getInt(ability);
+                    yield controller.callControllerScriptFunc(target, functionName, p1, p2, p3);
+                }
+                var groupId = target.getGroupId();
+                var group = scriptManager.getGroupById(groupId);
+                if (group != null) {
+                    var script = group.getBindings();
+                    scriptLib.setCurrentGroup(group);
+                    yield ActionServerLuaCall.callFunction(script, functionName, ability, action);
+                }
+                yield false;
+            }
+            // Both owner flavours name the entity that granted the ability rather than the action
+            // target: a gadget ability calling into its own controller, or into its own group.
+            case OwnerGadget -> {
+                if (functionName == null || functionName.isBlank()) yield false;
+                var owner = ability.getOwner();
+                if (owner == null) yield false;
+                var controller = owner.getEntityController();
+                if (controller != null) {
+                    var p1 = action.param1.getInt(ability);
+                    var p2 = action.param2.getInt(ability);
+                    var p3 = action.param3.getInt(ability);
+                    yield controller.callControllerScriptFunc(owner, functionName, p1, p2, p3);
+                }
+                var group = scriptManager.getGroupById(owner.getGroupId());
+                if (group != null) {
+                    var script = group.getBindings();
+                    scriptLib.setCurrentEntity(owner);
+                    scriptLib.setCurrentGroup(group);
+                    yield ActionServerLuaCall.callFunction(script, functionName, ability, action);
+                }
+                yield false;
+            }
+            case OwnerFromGroup -> {
+                if (functionName == null || functionName.isBlank()) yield false;
+                var owner = ability.getOwner();
+                if (owner == null) yield false;
+                var group = scriptManager.getGroupById(owner.getGroupId());
+                if (group == null) yield false;
+                var script = group.getBindings();
+                scriptLib.setCurrentEntity(owner);
+                scriptLib.setCurrentGroup(group);
+                yield ActionServerLuaCall.callFunction(script, functionName, ability, action);
             }
         };
     }
@@ -116,7 +157,7 @@ public final class ActionServerLuaCall extends AbilityActionHandler {
                 case 1 -> luaFunction.invoke(new LuaValue[] {lParam1});
                 case 2 -> luaFunction.invoke(new LuaValue[] {lParam1, lParam2});
                 case 3 -> luaFunction.invoke(new LuaValue[] {lParam1, lParam2, lParam3});
-                default -> luaFunction.invoke(new LuaValue[] {ScriptLoader.getScriptLibLua()});
+                default -> luaFunction.invoke(new LuaValue[] {ScriptLoader.buildScriptContext()});
             }
 
             return true;

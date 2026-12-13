@@ -28,6 +28,7 @@ import emu.grasscutter.net.proto.SceneGadgetInfoOuterClass.SceneGadgetInfo;
 import emu.grasscutter.net.proto.VectorOuterClass.Vector;
 import emu.grasscutter.scripts.EntityControllerScriptManager;
 import emu.grasscutter.scripts.constants.EventType;
+import emu.grasscutter.scripts.constants.ScriptGadgetState;
 import emu.grasscutter.scripts.data.*;
 import emu.grasscutter.server.packet.send.*;
 import emu.grasscutter.utils.helpers.ProtoHelper;
@@ -383,6 +384,45 @@ public class EntityGadget extends EntityBaseGadget {
         }
     }
 
+    /**
+     * Applies a state the client asked for through {@code ExecuteGadgetLuaReq}.
+     *
+     * <p>The gadget controllers are the authored way to translate a request parameter into a state
+     * ({@code SetGadgetState.lua} is literally {@code SetGadgetState(context, param1)}), but only
+     * 2121 of the 30557 gadget rows carry one. The remainder - the Geo seeds and pedestals, the
+     * DragonSpine seal stones, the push boxes - were dropped on the floor here, which is why they
+     * never reacted to anything. When no controller handles the request, {@code param1} is the
+     * requested state and the gadget may apply it itself.
+     */
+    @Override
+    public int onClientExecuteRequest(int param1, int param2, int param3) {
+        var controller = this.getEntityController();
+        if (controller != null && controller.hasScriptFunction("OnClientExecuteReq")) {
+            return controller.onClientExecuteRequest(this, param1, param2, param3);
+        }
+
+        if (!ScriptGadgetState.isKnownState(param1)) {
+            // Not a state, and there is no controller script that could interpret it: the request
+            // names something this gadget has no authored reaction to.
+            Grasscutter.getLogger()
+                    .debug(
+                            "[LUA] gadget {} (gid {}) ignores client request {} without a controller.",
+                            this.getConfigId(),
+                            this.getGadgetId(),
+                            param1);
+            return 0;
+        }
+
+        Grasscutter.getLogger()
+                .debug(
+                        "[LUA] gadget {} (gid {}) applies client state {} without a controller.",
+                        this.getConfigId(),
+                        this.getGadgetId(),
+                        param1);
+        this.updateState(param1);
+        return 0;
+    }
+
     @Override
     public void onCreate() {
         try {
@@ -391,6 +431,13 @@ public class EntityGadget extends EntityBaseGadget {
         }
         try {
             emu.grasscutter.game.world.OfferingSpawnHelper.onGadgetCreated(this);
+        } catch (Throwable ignored) {
+        }
+        // A compass crane can come back from the group cache mid-rotation (a dropped pose report,
+        // or a re-login during the animation); left alone the client draws the animation pose as
+        // the resting one and the rotate options stop matching.
+        try {
+            emu.grasscutter.game.entity.gadget.GadgetRotationStateHelper.normalizeState(this);
         } catch (Throwable ignored) {
         }
         // Lua event

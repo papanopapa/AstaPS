@@ -4,6 +4,8 @@ import emu.grasscutter.*;
 import emu.grasscutter.game.entity.GameEntity;
 import emu.grasscutter.game.props.ElementType;
 import emu.grasscutter.scripts.*;
+import emu.grasscutter.scripts.constants.EventType;
+import emu.grasscutter.scripts.data.ScriptArgs;
 import java.util.Set;
 import javax.script.*;
 import org.luaj.vm2.*;
@@ -58,7 +60,31 @@ public class EntityController {
         return 0;
     }
 
+    /**
+     * Whether the controller script defines {@code funcName}.
+     *
+     * <p>Callers that treat "no controller" as "nothing to run" have to be able to tell a script
+     * that lacks a callback apart from one that runs it and asks for a different state.
+     */
+    public boolean hasScriptFunction(String funcName) {
+        if (funcName == null || funcName.isEmpty() || this.entityControllerBindings == null) {
+            return false;
+        }
+        return this.entityControllerBindings.get(funcName) instanceof LuaValue;
+    }
+
     // TODO actual execution should probably be handle by EntityControllerScriptManager
+    public boolean callControllerScriptFunc(GameEntity entity, String funcName, int param1, int param2, int param3) {
+        LuaValue ret =
+                callControllerScriptFunc(
+                        entity,
+                        funcName,
+                        LuaValue.valueOf(param1),
+                        LuaValue.valueOf(param2),
+                        LuaValue.valueOf(param3));
+        return ret != null && (!ret.isint() || ret.toint() >= 0);
+    }
+
     private LuaValue callControllerScriptFunc(GameEntity entity, String funcName, LuaValue arg1) {
         return callControllerScriptFunc(entity, funcName, arg1, LuaValue.NIL, LuaValue.NIL);
     }
@@ -80,19 +106,32 @@ public class EntityController {
         if (funcLua != null) {
             try {
                 var function = funcLua;
+                var scriptLib = ScriptLoader.getScriptLib();
+                // Controllers are invoked by the server, not by a scene event, so they supply their
+                // own source/target ids for context.target_entity_id and friends.
+                var args =
+                        new ScriptArgs(
+                                        entity.getGroupId(),
+                                        EventType.EVENT_NONE,
+                                        entity.getConfigId(),
+                                        entity.getEntityTypeId())
+                                .setTargetEntityId(entity.getId());
                 ret =
-                        ScriptLoader.getScriptLib()
-                                .withEntityContext(
-                                        entity,
-                                        () ->
-                                                function.invoke(
-                                                                new LuaValue[] {
-                                                                    ScriptLoader.getScriptLibLua(),
-                                                                    arg1,
-                                                                    arg2,
-                                                                    arg3
-                                                                })
-                                                        .arg1());
+                        scriptLib.withEntityContext(
+                                entity,
+                                () ->
+                                        scriptLib.withCallParams(
+                                                args,
+                                                () ->
+                                                        function.invoke(
+                                                                        new LuaValue[] {
+                                                                            ScriptLoader
+                                                                                    .buildScriptContext(),
+                                                                            arg1,
+                                                                            arg2,
+                                                                            arg3
+                                                                        })
+                                                                .arg1()));
             } catch (LuaError error) {
                 ScriptLib.logger.error(
                         "[LUA] call function failed in gadget {} with {} {} {},{}",

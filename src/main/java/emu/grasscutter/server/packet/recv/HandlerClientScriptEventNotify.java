@@ -16,6 +16,15 @@ public class HandlerClientScriptEventNotify extends PacketHandler {
     @Override
     public void handle(GameSession session, byte[] header, byte[] payload) throws Exception {
         val data = ClientScriptEventNotify.parseFrom(payload);
+        // Client-driven puzzles (rotation cubes, monuments) report their hit here. Without this
+        // line an unhandled event type is indistinguishable from a client that never sent one.
+        Grasscutter.getLogger()
+                .debug(
+                        "[SCRIPT-EVENT] type={} source={} target={} params={}",
+                        data.getEventType(),
+                        data.getSourceEntityId(),
+                        data.getTargetEntityId(),
+                        data.getParamListList());
         val scriptManager = session.getPlayer().getScene().getScriptManager();
         val args =
                 new ScriptArgs(0, data.getEventType())

@@ -24,7 +24,7 @@ public final class PacketGetAllMailResultNotify extends BasePacket {
 
         synchronized (player) {
             var inbox = player.getAllMail();
-            if (!gifts && !inbox.isEmpty()) {
+            if (!inbox.isEmpty()) {
                 packet.addAllMailList(
                         inbox.stream()
                                 .filter(mail -> mail.stateValue == 1)
@@ -32,6 +32,7 @@ public final class PacketGetAllMailResultNotify extends BasePacket {
                                 .map(mail -> mail.toProto(player))
                                 .toList());
             } else {
+                // Empty mailbox.
                 // TODO: Implement the gift mailbox.
                 packet.addAllMailList(List.of());
             }

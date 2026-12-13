@@ -88,6 +88,32 @@ public class HandlerEnterSceneDoneReq extends PacketHandler {
                         questGroupSuites);
         session.send(new PacketGroupSuiteNotify(questGroupSuites));
 
+        // ==== patch-scene-events: 兜底补发隐形任务条件 ====
+        // 正常情况下这两个事件只在 PostEnterSceneReq 里发（客户端「场景进入完成」后主动发）。
+        // 但服务端主动换场景、副本退出、传送、剧情强制切场景时客户端往往不发这个包，
+        // 于是 QUEST_CONTENT_ENTER_MY_WORLD / QUEST_CONTENT_LEAVE_SCENE 永远收不到，
+        // 依赖它们的任务（如 102407、1101508）会永久卡住。这里在「场景加载完成」时补发一次。
+        // 重复触发对已满足条件的任务幂等，不会重复发奖。
+        try {
+            var questManager = player.getQuestManager();
+            var curScene = player.getScene();
+            if (questManager != null && curScene != null) {
+                if (curScene.getSceneType() == emu.grasscutter.game.props.SceneType.SCENE_WORLD) {
+                    questManager.queueEvent(
+                            emu.grasscutter.game.quest.enums.QuestContent.QUEST_CONTENT_ENTER_MY_WORLD,
+                            curScene.getId());
+                }
+                int prevScene = curScene.getPrevScene();
+                if (prevScene > 0 && prevScene != curScene.getId()) {
+                    questManager.queueEvent(
+                            emu.grasscutter.game.quest.enums.QuestContent.QUEST_CONTENT_LEAVE_SCENE, prevScene);
+                }
+            }
+        } catch (Throwable t) {
+            Grasscutter.getLogger()
+                    .warn("patch-scene-events failed uid={}: {}", player.getUid(), t.toString());
+        }
+
         // Commission monsters live in dynamic groups exactly like the quest ones above, and nothing
         // else brings them in: generation only loads them when the player already happens to be
         // standing in Teyvat with a live scene, which is never true at login. Without this the

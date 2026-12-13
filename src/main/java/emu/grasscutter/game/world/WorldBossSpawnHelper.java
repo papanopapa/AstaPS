@@ -569,6 +569,22 @@ public final class WorldBossSpawnHelper {
         return expected / 100 == actual / 100 && Math.abs(expected - actual) <= 10;
     }
 
+    /**
+     * [fix:boss-stack] Is {@code actual} a body that can stand in for {@code expected} - i.e. the
+     * same boss catalog family, allowing the element/suffix variants (Geovishap 26050101 rock /
+     * 26050201 fire / 26050301 electro / 26050401 ice all share 2605)? Used where deleting the
+     * "extras" must never delete the last boss body standing.
+     */
+    private static boolean isBossFamilyOf(int expected, int actual) {
+        if (expected <= 0 || actual <= 0) {
+            return false;
+        }
+        if (WorldBossSpawnHelper.isMatchingBossMonsterId(expected, actual)) {
+            return true;
+        }
+        return expected / 10000 == actual / 10000;
+    }
+
     public static void ensureNearbyBosses(Scene var0) {
         if (var0 == null || var0.getPlayers().isEmpty()) {
             return;
@@ -737,7 +753,9 @@ public final class WorldBossSpawnHelper {
             return;
         }
         Long var13 = lastBossSpawnAttemptMs.get(var5);
-        if (var13 != null && var3 - var13 < 2500L) {
+        // [fix:boss-stack] 2.5s let the respawn/thrash loop stack a new copy every couple of
+        // seconds. A successful spawn is durable for a while - give it 15s before retrying.
+        if (var13 != null && var3 - var13 < 15000L) {
             return;
         }
         lastBossSpawnAttemptMs.put(var5, var3);
@@ -776,9 +794,14 @@ public final class WorldBossSpawnHelper {
                 continue;
             }
             for (Player p : scene.getPlayers()) {
-                if (p.getPosition() != null
-                        && p.getPosition().computeDistance(em.getPosition())
-                                <= (double) BOSS_SPAWN_DISTANCE) {
+                if (p.getPosition() == null) continue;
+                // [fix:boss-stack] Measure on the XZ plane. The 3D distance flipped across the
+                // 220m threshold whenever the player stood on the arena rim (log said 219m but
+                // with height it was >220), so the boss was despawned as an "orphan" and the
+                // next tick spawned yet another copy.
+                double dx = p.getPosition().getX() - em.getPosition().getX();
+                double dz = p.getPosition().getZ() - em.getPosition().getZ();
+                if (Math.sqrt(dx * dx + dz * dz) <= (double) BOSS_SPAWN_DISTANCE) {
                     return true;
                 }
             }
@@ -1528,19 +1551,34 @@ public final class WorldBossSpawnHelper {
             return;
         }
         ArrayList<EntityMonster> toRemove = new ArrayList<EntityMonster>();
+        boolean hasCandidateBoss = false;
         for (GameEntity ge : scene.getEntities().values()) {
             if (!(ge instanceof EntityMonster)) continue;
             EntityMonster em = (EntityMonster) ge;
             if (em.getGroupId() != bossSpawnEntry.groupId) continue;
-            if (WorldBossSpawnHelper.isMatchingBossMonsterId(
+            if (WorldBossSpawnHelper.isBossFamilyOf(
                     bossSpawnEntry.monsterId, em.getEntityTypeId())) {
+                hasCandidateBoss = true;
                 continue;
             }
             toRemove.add(em);
         }
+        // [fix:boss-stack] Safety valve: if the group currently holds no boss-family monster at
+        // all, deleting the "extras" would leave the arena *completely empty* (the owner walked to
+        // the arena and found nothing). Never wipe a group that has no boss body in it - let the
+        // spawn path handle it instead.
+        if (!hasCandidateBoss) {
+            return;
+        }
         for (EntityMonster em : toRemove) {
             try {
-                scene.removeEntity(em);
+                // [fix:boss-stack] VISION_REMOVE, not VISION_DIE: a death vision plays the
+                // collapse animation and leaves the corpse model standing, so the extra Geovishap
+                // variants stayed on screen as if they were real bosses.
+                scene.removeEntity(
+                        em,
+                        emu.grasscutter.net.proto.VisionTypeOuterClass.VisionType
+                                .VisionType_VISION_REMOVE);
                 Grasscutter.getLogger()
                         .info(
                                 "WorldBossSpawnHelper removed non-boss {} entityId={} in group {}",
@@ -1557,16 +1595,24 @@ public final class WorldBossSpawnHelper {
             ArrayList<EntityMonster> aliveBosses = new ArrayList<EntityMonster>();
             for (GameEntity var5 : var0.getEntities().values()) {
                 EntityMonster var6;
+                // [fix:boss-stack] Collect by group + "is the boss family" and ignore the level
+                // mismatch: a stacked copy can carry a different level, and the old exact
+                // entityTypeId/level test collected nothing at all, so duplicates were never
+                // cleaned up.
                 if (!(var5 instanceof EntityMonster)
                         || (var6 = (EntityMonster) var5).getGroupId() != var1.groupId
-                        || var6.getEntityTypeId() != var1.monsterId
                         || !var6.isAlive()
-                        || var6.getLevel() != var2) continue;
+                        || !WorldBossSpawnHelper.isMatchingBossMonsterId(
+                                var1.monsterId, var6.getEntityTypeId())) continue;
                 aliveBosses.add(var6);
             }
             while (aliveBosses.size() > 1) {
                 EntityMonster var7 = (EntityMonster) aliveBosses.remove(aliveBosses.size() - 1);
-                var0.removeEntity((GameEntity) var7);
+                // [fix:boss-stack] Remove hard: the duplicate must vanish, not collapse in place.
+                var0.removeEntity(
+                        (GameEntity) var7,
+                        emu.grasscutter.net.proto.VisionTypeOuterClass.VisionType
+                                .VisionType_VISION_REMOVE);
                 Grasscutter.getLogger()
                         .debug(
                                 "WorldBossSpawnHelper removed extra Java boss cfg {} in group {}",
@@ -1581,11 +1627,16 @@ public final class WorldBossSpawnHelper {
         if (var0 != null && var2 != null) {
             for (GameEntity var4 : var0.getEntities().values()) {
                 EntityMonster var5;
+                // [fix:boss-stack] Same group + a boss body of the same catalog family = the boss
+                // is present. Group id alone counted leftover wildlife as "boss here", so the
+                // spawn path never refilled an empty arena; exact monsterId alone never matched a
+                // drifted variant and forceRespawn stacked copies every tick. The family test
+                // (2605xxxx) sits between the two.
                 if (!(var4 instanceof EntityMonster)
                         || (var5 = (EntityMonster) var4).getGroupId() != var2.groupId
-                        || !WorldBossSpawnHelper.isMatchingBossMonsterId(
-                                var2.monsterId, var5.getEntityTypeId())
-                        || !var5.isAlive()) continue;
+                        || !var5.isAlive()
+                        || !WorldBossSpawnHelper.isBossFamilyOf(
+                                var2.monsterId, var5.getEntityTypeId())) continue;
                 return true;
             }
             return false;

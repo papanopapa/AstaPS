@@ -23,8 +23,9 @@ public final class RespawnPositionHelper {
         try {
             unlocked = player.getUnlockedScenePoints(sceneId);
         } catch (Throwable t) {
-            Grasscutter.getLogger().warn("getUnlockedScenePoints failed sceneId={}", sceneId, t);
-            return deathPos.clone();
+            Grasscutter.getLogger()
+                    .warn("getUnlockedScenePoints failed sceneId={}", sceneId, t);
+            return GameConstants.START_POSITION.clone();
         }
         if (unlocked == null || unlocked.isEmpty()) {
             Grasscutter.getLogger()
@@ -32,7 +33,7 @@ public final class RespawnPositionHelper {
                             "No unlocked scene points for uid={} sceneId={}, stay put",
                             player.getUid(),
                             sceneId);
-            return deathPos.clone();
+            return GameConstants.START_POSITION.clone();
         }
 
         ScenePointEntry best = null;
@@ -64,7 +65,7 @@ public final class RespawnPositionHelper {
                             player.getUid(),
                             sceneId,
                             unlocked.size());
-            return deathPos.clone();
+            return GameConstants.START_POSITION.clone();
         }
         PointData pd = best.getPointData();
         Position out = pd.getTranPos();

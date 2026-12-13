@@ -20,7 +20,13 @@ public class HandlerSceneEntityDrownReq extends PacketHandler {
         if (scene == null) {
             return;
         }
-        GameEntity entity = scene.getEntityById(req.getEntityId());
+        int entityId = req.getEntityId();
+        if (entityId == 0 && player.getTeamManager() != null
+                && player.getTeamManager().getCurrentAvatarEntity() != null) {
+            entityId = player.getTeamManager().getCurrentAvatarEntity().getId();
+        }
+
+        GameEntity entity = scene.getEntityById(entityId);
 
         if (entity == null
                 || !(entity instanceof EntityMonster || entity instanceof EntityAvatar)) {
@@ -39,6 +45,6 @@ public class HandlerSceneEntityDrownReq extends PacketHandler {
             // TODO: make a list somewhere of all entities to remove per tick rather than one by one
             scene.killEntity(entity, 0);
         }
-        scene.broadcastPacket(new PacketSceneEntityDrownRsp(req.getEntityId()));
+        scene.broadcastPacket(new PacketSceneEntityDrownRsp(entityId));
     }
 }

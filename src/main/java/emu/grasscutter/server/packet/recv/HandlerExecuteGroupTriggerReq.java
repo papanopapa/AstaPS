@@ -1,5 +1,6 @@
 package emu.grasscutter.server.packet.recv;
 
+import emu.grasscutter.Grasscutter;
 import emu.grasscutter.net.packet.*;
 import emu.grasscutter.net.proto.ExecuteGroupTriggerReqOuterClass.ExecuteGroupTriggerReq;
 import emu.grasscutter.scripts.constants.EventType;
@@ -19,6 +20,19 @@ public class HandlerExecuteGroupTriggerReq extends PacketHandler {
         var req = ExecuteGroupTriggerReq.parseFrom(payload);
         var player = session.getPlayer();
         var scene = player == null ? null : player.getScene();
+
+        // The names a client fires here are the authored hook points (SquareBeHit and friends).
+        // Log them: a source_name that no group listens for is otherwise silent.
+        Grasscutter.getLogger()
+                .debug(
+                        "[GROUP-TRIGGER] uid={} source_name={} source={} target={} params={}/{}/{}",
+                        player == null ? 0 : player.getUid(),
+                        req.getSourceName(),
+                        req.getSourceEntityId(),
+                        req.getTargetEntityId(),
+                        req.getParam1(),
+                        req.getParam2(),
+                        req.getParam3());
 
         if (scene != null && scene.getScriptManager() != null) {
             // The trigger lives in the source entity's group; 0 reaches every loaded group.

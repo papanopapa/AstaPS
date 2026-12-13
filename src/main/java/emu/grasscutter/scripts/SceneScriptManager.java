@@ -1408,6 +1408,82 @@ public class SceneScriptManager {
         }
     }
 
+    /**
+     * Group-level functions a hit on a gadget may run, in priority order.
+     *
+     * <p>{@code SquareBeHit} is what the shipped {@code BlackBoxPlay/LightSquare} modules define for
+     * the rotating-cube puzzles; the other two names cover author scripts that expect a generic
+     * "someone hit this gadget" hook.
+     */
+    private static final List<String> GADGET_HIT_HANDLERS =
+            List.of("SquareBeHit", "OnGadgetHit", "OnBeHit");
+
+    /**
+     * Feeds an attack on a gadget into its group script.
+     *
+     * <p>Nothing dispatched this before: scene gadgets have no ability triggers (their abilities are
+     * not even loaded), HP-less gadgets never reach {@code damage()} and therefore never reach
+     * {@code runLuaCallbacks}, and the Lua modules that implement the puzzles listen for a handler
+     * the trigger table cannot register. The hit is delivered directly, with the attacker as
+     * {@code source_entity_id} and the gadget itself as {@code target_entity_id}.
+     *
+     * @return whether a handler was found and invoked.
+     */
+    public boolean callGadgetHitHandler(
+            EntityGadget gadget, int attackerEntityId, int damage, int elementType) {
+        if (gadget == null) return false;
+        int groupId = gadget.getGroupId();
+        if (groupId <= 0) return false;
+        // Only script-spawned scene gadgets carry group metadata; anything else has no group script.
+        if (gadget.getMetaGadget() == null) return false;
+
+        var instance = this.getGroupInstanceById(groupId);
+        // Never let a hit pull in a group that is not loaded: getGroupById() loads blocks (and spawns
+        // their contents) for a group the player may be nowhere near.
+        var group = instance != null ? instance.getLuaGroup() : this.sceneGroups.get(groupId);
+        if (group == null) return false;
+        var bindings = group.getBindings();
+        if (bindings == null) return false;
+
+        for (var name : GADGET_HIT_HANDLERS) {
+            if (!(bindings.get(name) instanceof LuaFunction)) continue;
+
+            var args =
+                    new ScriptArgs(
+                                    groupId,
+                                    EventType.EVENT_NONE,
+                                    gadget.getConfigId(),
+                                    gadget.getEntityTypeId())
+                            .setParam3(damage)
+                            .setSourceEntityId(attackerEntityId)
+                            .setTargetEntityId(gadget.getId())
+                            .setEventSource(gadget.getConfigId());
+
+            try {
+                var scriptLib = ScriptLoader.getScriptLib();
+                scriptLib.withEntityContext(
+                        gadget,
+                        group,
+                        () ->
+                                scriptLib.withCallParams(
+                                        args, () -> this.callScriptFunc(name, group, args)));
+                Grasscutter.getLogger()
+                        .debug(
+                                "[GADGET-HIT] group {} handler {} ran for config {} (attacker {})",
+                                groupId,
+                                name,
+                                gadget.getConfigId(),
+                                attackerEntityId);
+                return true;
+            } catch (Throwable ex) {
+                ScriptLib.logger.error(
+                        "[LUA] gadget hit handler {} failed in group {}", name, groupId, ex);
+                return false;
+            }
+        }
+        return false;
+    }
+
     private LuaValue callScriptFunc(String funcName, SceneGroup group, ScriptArgs params) {
         LuaValue funcLua = null;
         if (funcName != null && !funcName.isEmpty()) {
@@ -1430,7 +1506,7 @@ public class SceneScriptManager {
 
     public LuaValue safetyCall(String name, LuaValue func, LuaValue args, SceneGroup group) {
         try {
-            return func.call(ScriptLoader.getScriptLibLua(), args);
+            return func.call(ScriptLoader.buildScriptContext(), args);
         } catch (RuntimeException error) {
             // LuaError, but also the odd crash inside luaj's own traceback builder, which used to
             // escape a method whose whole job is to contain script failures
@@ -1587,10 +1663,12 @@ public class SceneScriptManager {
         entity.setPoseId(monster.pose_id);
         entity.setMetaMonster(monster);
 
-        if (!this.isRestoringMonster()) {
-            this.getScriptMonsterSpawnService()
-                    .onMonsterCreatedListener
-                    .forEach(action -> action.onNotify(entity));
+        // The spawn service is created lazily by the group loader/tick; a restore that runs before
+        // it exists (DailyTaskGroupLifecycle.refresh on a fresh scene) used to throw out of the
+        // whole scene tick and leave every later group in that tick unloaded.
+        var spawnService = this.getScriptMonsterSpawnService();
+        if (!this.isRestoringMonster() && spawnService != null) {
+            spawnService.onMonsterCreatedListener.forEach(action -> action.onNotify(entity));
         }
 
         return entity;

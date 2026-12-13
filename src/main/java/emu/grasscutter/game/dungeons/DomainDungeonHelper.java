@@ -35,6 +35,11 @@ import emu.grasscutter.data.excels.dungeon.DungeonData;
 import emu.grasscutter.data.excels.dungeon.DungeonEntryData;
 import emu.grasscutter.game.avatar.AvatarExtraLevelHelper;
 import emu.grasscutter.game.battlepass.BattlePassBuyHelper;
+import emu.grasscutter.game.dungeons.DomainChallengeKeyHelper;
+import emu.grasscutter.game.dungeons.DomainContinueSpawnHelper;
+import emu.grasscutter.game.dungeons.DomainSceneResetHelper;
+import emu.grasscutter.game.dungeons.enums.DungeonType;
+import emu.grasscutter.game.dungeons.DungeonManager;
 import emu.grasscutter.game.dungeons.enums.DungeonSubType;
 import emu.grasscutter.game.player.Player;
 import emu.grasscutter.game.props.ClimateType;
@@ -391,9 +396,19 @@ public final class DomainDungeonHelper {
                             });
             return false;
         }
+        // ==== patch-dungeon-entry: 剧情副本(DUNGEON_PLOT)入口点数据缺失 / 距离过远时放行 ====
+        // 原版会直接拒绝，剧情副本的实际入口常常只存在于客户端地图数据里，服务端 ScenePointEntry 表没有。
+        boolean plotDungeon = dungeonData.getType() == DungeonType.DUNGEON_PLOT;
         ScenePointEntry scenePointEntry =
                 GameData.getScenePointEntryById((int) scene.getId(), (int) n);
         if (scenePointEntry == null || scenePointEntry.getPointData() == null) {
+            if (plotDungeon) {
+                Grasscutter.getLogger()
+                        .warn(
+                                "patch-dungeon-entry: allowing plot dungeon enter uid={} with missing point {} in scene {} (dungeon {})",
+                                new Object[] {player.getUid(), n, scene.getId(), n2});
+                return !player.isScenePointForceLocked(scene.getId(), n);
+            }
             Grasscutter.getLogger()
                     .warn(
                             "Blocked dungeon enter uid={} unknown point {} in scene {}",
@@ -412,21 +427,32 @@ public final class DomainDungeonHelper {
         if (!DomainDungeonHelper.isNearEntryPoint(player.getPosition(), pointData)) {
             Position position = DomainDungeonHelper.resolveEntryAnchor(pointData);
             Position position2 = player.getPosition();
-            Grasscutter.getLogger()
-                    .warn(
-                            "Blocked dungeon enter uid={} point={} dungeon={}: player at ({}, {}, {}), entry at ({}, {}, {})",
-                            new Object[] {
-                                player.getUid(),
-                                n,
-                                n2,
-                                Float.valueOf(position2 != null ? position2.getX() : 0.0f),
-                                Float.valueOf(position2 != null ? position2.getY() : 0.0f),
-                                Float.valueOf(position2 != null ? position2.getZ() : 0.0f),
-                                Float.valueOf(position != null ? position.getX() : 0.0f),
-                                Float.valueOf(position != null ? position.getY() : 0.0f),
-                                Float.valueOf(position != null ? position.getZ() : 0.0f)
-                            });
-            return false;
+            if (plotDungeon) {
+                // patch-dungeon-entry: 剧情副本不校验站桩距离
+                Grasscutter.getLogger()
+                        .warn(
+                                "patch-dungeon-entry: ignoring entry distance uid={} point={} dungeon={} (player {},{},{})",
+                                new Object[] {player.getUid(), n, n2,
+                                    Float.valueOf(position2 != null ? position2.getX() : 0.0f),
+                                    Float.valueOf(position2 != null ? position2.getY() : 0.0f),
+                                    Float.valueOf(position2 != null ? position2.getZ() : 0.0f)});
+            } else {
+                Grasscutter.getLogger()
+                        .warn(
+                                "Blocked dungeon enter uid={} point={} dungeon={}: player at ({}, {}, {}), entry at ({}, {}, {})",
+                                new Object[] {
+                                    player.getUid(),
+                                    n,
+                                    n2,
+                                    Float.valueOf(position2 != null ? position2.getX() : 0.0f),
+                                    Float.valueOf(position2 != null ? position2.getY() : 0.0f),
+                                    Float.valueOf(position2 != null ? position2.getZ() : 0.0f),
+                                    Float.valueOf(position != null ? position.getX() : 0.0f),
+                                    Float.valueOf(position != null ? position.getY() : 0.0f),
+                                    Float.valueOf(position != null ? position.getZ() : 0.0f)
+                                });
+                return false;
+            }
         }
         return !player.isScenePointForceLocked(scene.getId(), n);
     }
