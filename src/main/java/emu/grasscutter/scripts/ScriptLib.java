@@ -92,6 +92,34 @@ public class ScriptLib {
         this.callParams.set(callArgs);
     }
 
+    /** The event a script is currently running for, used to expose {@code context.source_entity_id}. */
+    public ScriptArgs getCurrentCallParams() {
+        return this.callParams.getIfExists();
+    }
+
+    public void removeCurrentCallParams() {
+        this.callParams.remove();
+    }
+
+    /**
+     * Runs {@code callback} with a synthetic call context. Entity scripts (controllers, session
+     * scripts) are invoked by the server rather than by a scene event, so they have to supply the
+     * source/target ids themselves.
+     */
+    public <T> T withCallParams(ScriptArgs args, Supplier<T> callback) {
+        var previous = this.callParams.getIfExists();
+        this.callParams.set(args);
+        try {
+            return callback.get();
+        } finally {
+            if (previous != null) {
+                this.callParams.set(previous);
+            } else {
+                this.callParams.remove();
+            }
+        }
+    }
+
     public Optional<SceneGroup> getCurrentGroup() {
         return Optional.of(this.currentGroup.get());
     }
@@ -943,7 +971,7 @@ public class ScriptLib {
     }
 
     public int GetEntityIdByConfigId(int configId) {
-        logger.warn("[LUA] Call GetEntityIdByConfigId with {}", configId);
+        logger.debug("[LUA] Call GetEntityIdByConfigId with {}", configId);
 
         var entity =
                 getSceneScriptManager()
@@ -969,7 +997,9 @@ public class ScriptLib {
                         ? scene.getEntityByConfigId(configId, getCurrentGroup().get().id)
                         : scene.getEntityByConfigId(configId, groupId);
         if (!(gadget instanceof EntityGadget)) {
-            return -1;
+            // Scripts treat 0 as "default state"; -1 made every unspawned or not-yet-streamed
+            // gadget look like an error and broke state comparisons in puzzle scripts.
+            return 0;
         }
         return ((EntityGadget) gadget).getState();
     }
@@ -1772,54 +1802,129 @@ public class ScriptLib {
 
     public int SetPlatformPointArray(
             int entityConfigId, int pointArrayId, int[] var3, LuaTable var4) {
-        logger.debug(
-                "[LUA] Call unchecked SetPlatformPointArray with {} {} {} {}",
-                entityConfigId,
-                pointArrayId,
-                var3,
-                printTable(var4));
+        int routeType = var4 == null ? 0 : var4.get("route_type").optint(0);
+        boolean turnMode = var4 != null && var4.get("turn_mode").optboolean(false);
 
-        val entity =
-                getSceneScriptManager()
-                        .getScene()
-                        .getEntityByConfigId(entityConfigId, getCurrentGroup().get().id);
+        if (logger.isDebugEnabled()) {
+            logger.debug(
+                    "[LUA] Call SetPlatformPointArray with {} {} {} {}",
+                    entityConfigId,
+                    pointArrayId,
+                    Arrays.toString(var3),
+                    var4 == null ? "{}" : printTable(var4));
+        }
+
+        val manager = getSceneScriptManager();
+        val scene = manager.getScene();
+        val entity = scene.getEntityByConfigId(entityConfigId, getCurrentGroup().get().id);
         if (entity == null) {
             return 1;
         }
         if (!(entity instanceof EntityGadget entityGadget)) {
             return 2;
         }
+        if (entityGadget.getMetaGadget() == null) {
+            logger.warn(
+                    "[LUA] SetPlatformPointArray skipped: gadget {} has no meta gadget config",
+                    entityConfigId);
+            return 3;
+        }
 
+        val pointIds = var3 == null || var3.length == 0 ? new int[] {1} : var3;
+        val array = ScenePointArray.get(scene.getId(), pointArrayId);
+        if (array == null) {
+            // Without the authored points the client has nothing to rotate through; the gadget is
+            // still left on a valid route so a later call can succeed.
+            logger.warn(
+                    "[LUA] SetPlatformPointArray: point array {} is not defined for scene {}",
+                    pointArrayId,
+                    scene.getId());
+        }
+
+        PointArrayRoute route;
+        double seconds;
         synchronized (entityGadget) {
+            entityGadget.invalidatePlatformRouteRun();
             var routeConfig = entityGadget.getRouteConfig();
-            if (!(routeConfig instanceof PointArrayRoute)) {
+            PointArrayRoute pointArrayRoute;
+            if (routeConfig instanceof PointArrayRoute existingRoute) {
+                pointArrayRoute = existingRoute;
+            } else {
                 // A config route's scheduled points must not keep moving the gadget after the swap.
-                entityGadget.invalidatePlatformRouteRun();
                 if (routeConfig instanceof ConfigRoute configRoute) {
                     for (int id : configRoute.getScheduledIndexes()) {
-                        sceneScriptManager.get().getScene().getScheduler().cancelTask(id);
+                        scene.getScheduler().cancelTask(id);
                     }
                     configRoute.getScheduledIndexes().clear();
                 }
-                routeConfig = new PointArrayRoute((entityGadget).getMetaGadget());
-                entityGadget.setRouteConfig(routeConfig);
+                pointArrayRoute = new PointArrayRoute(entityGadget.getMetaGadget());
+                entityGadget.setRouteConfig(pointArrayRoute);
             }
 
-            val configRoute = (PointArrayRoute) routeConfig;
-
-            if (configRoute.getPointArrayId() == pointArrayId) {
-                return -1;
-            }
-
-            configRoute.setPointArrayId(pointArrayId);
+            // Every call is a fresh rotation; an already-started route would swallow the notify.
+            pointArrayRoute.stopRoute(scene);
+            // turn_mode rotations replay in place: the client treats each point as an absolute move,
+            // so the anchor has to be the cube itself or it walks off to the array's own site.
+            pointArrayRoute.apply(
+                    array, pointIds, routeType, turnMode, entityGadget.getPosition());
+            route = pointArrayRoute;
+            seconds = pointArrayRoute.getSeconds();
         }
 
-        sceneScriptManager
-                .get()
-                .getScene()
-                .broadcastPacket(new PacketPlatformChangeRouteNotify(entityGadget));
+        // Publishes PlatformStartRouteNotify with the resolved geometry.
+        entityGadget.startPlatform();
+        scene.broadcastPacket(new PacketPlatformChangeRouteNotify(entityGadget));
 
-        return -1;
+        // The scripts finish a rotation on EVENT_PLATFORM_REACH_POINT (they clear their
+        // "isrotating" flag there), so the server has to time that event itself.
+        int ticks =
+                (int)
+                        Math.ceil(
+                                Math.max(0.1d, seconds)
+                                        * 1000d
+                                        / Math.max(
+                                                1,
+                                                emu.grasscutter.config.Configuration
+                                                        .GAME_INFO
+                                                        .tickRateMs));
+        scene.getScheduler()
+                .scheduleDelayedTask(
+                        () -> {
+                            synchronized (entityGadget) {
+                                if (entityGadget.getRouteConfig() != route) return;
+                                if (route.isTurnMode()) {
+                                    // The turn is over: the pose it ends in becomes the cube's
+                                    // resting pose, so neither the stop notify nor a later appear
+                                    // snaps it back to the authored facing.
+                                    route.settleTurnRotation();
+                                    val turned = route.getTurnRotation();
+                                    if (turned != null) entityGadget.getRotation().set(turned);
+                                }
+                                route.stopRoute(scene);
+                            }
+                            manager.callEvent(
+                                    new ScriptArgs(
+                                                    entityGadget.getGroupId(),
+                                                    EventType.EVENT_PLATFORM_REACH_POINT,
+                                                    entityConfigId,
+                                                    pointArrayId)
+                                            .setParam3(route.getCurrentPoint())
+                                            .setEventSource(entityConfigId));
+                            scene.broadcastPacket(new PacketPlatformChangeRouteNotify(entityGadget));
+                            if (route.isTurnMode() && PointArrayRoute.isTurnRefreshesEntity()) {
+                                // The client does not turn a cube from the route it is given, so
+                                // the pose the turn ended in is stated again as a fresh transform.
+                                scene.broadcastPacket(
+                                        new PacketSceneEntityDisappearNotify(
+                                                entityGadget, VisionType.VisionType_VISION_REFRESH));
+                                scene.broadcastPacket(
+                                        new PacketSceneEntityAppearNotify(
+                                                entityGadget, VisionType.VisionType_VISION_REFRESH, 0));
+                            }
+                        },
+                        ticks);
+
+        return 0;
     }
 
     public int SetPlatformRouteId(int entityConfigId, int routeId) {
@@ -1836,7 +1941,12 @@ public class ScriptLib {
             return 2;
         }
 
-        synchronized (entityGadget) {
+                if (entityGadget.getMetaGadget() == null) {
+            logger.warn("[LUA] SetPlatformRouteId skipped: gadget {} has no meta gadget config", entityConfigId);
+            return 3;
+        }
+
+synchronized (entityGadget) {
             var routeConfig = entityGadget.getRouteConfig();
             if (!(routeConfig instanceof ConfigRoute)) {
                 routeConfig = new ConfigRoute(entityGadget.getMetaGadget());
